@@ -90,6 +90,7 @@ class TokenStatsManager {
             
             let meta = getSessionMetadata(for: convId, dbURL: dbURL)
             let modelMap = meta.modelMap
+            let sortedModelEntries = modelMap.sorted { $0.key < $1.key }
             let stepDurations = meta.stepDurations
             var sessionRecords: [TokenRecord] = []
             var genIdx = 0
@@ -109,7 +110,17 @@ class TokenStatsManager {
                 let duration = stepIndex.flatMap { stepDurations[$0] } ?? 0.0
                 
                 if let input = input {
-                    let modelName = modelMap[genIdx] ?? (modelMap.values.first ?? "Gemini 3.8 Flash (Medium)")
+                    let transcriptModel = (json["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let modelName: String
+                    if let tm = transcriptModel, !tm.isEmpty {
+                        modelName = TokenStatsManager.formatModelSlug(tm)
+                    } else if let exact = modelMap[genIdx] {
+                        modelName = exact
+                    } else if let nearest = sortedModelEntries.last(where: { $0.key <= genIdx })?.value ?? sortedModelEntries.first?.value {
+                        modelName = nearest
+                    } else {
+                        modelName = "Unknown Model"
+                    }
                     sessionRecords.append(TokenRecord(
                         modelName: modelName,
                         inputTokens: input,
@@ -131,21 +142,6 @@ class TokenStatsManager {
         self.lastScanTime = Date()
         return records
     }
-    
-    private static let knownPatterns: [(Data, String)] = [
-        ("Claude Sonnet 4.6 (Thinking)".data(using: .utf8)!, "Claude Sonnet 4.6 (Thinking)"),
-        ("Claude Sonnet 4.6".data(using: .utf8)!, "Claude Sonnet 4.6"),
-        ("Claude Opus 4.6 (Thinking)".data(using: .utf8)!, "Claude Opus 4.6 (Thinking)"),
-        ("Claude Opus 4.6".data(using: .utf8)!, "Claude Opus 4.6"),
-        ("Gemini 3.8 Flash (High)".data(using: .utf8)!, "Gemini 3.8 Flash (High)"),
-        ("Gemini 3.8 Flash (Medium)".data(using: .utf8)!, "Gemini 3.8 Flash (Medium)"),
-        ("Gemini 3.8 Flash (Low)".data(using: .utf8)!, "Gemini 3.8 Flash (Low)"),
-        ("Gemini 3.5 Flash (High)".data(using: .utf8)!, "Gemini 3.5 Flash (High)"),
-        ("Gemini 3.5 Flash".data(using: .utf8)!, "Gemini 3.5 Flash"),
-        ("GPT-OSS 120B (Medium)".data(using: .utf8)!, "GPT-OSS 120B (Medium)"),
-        ("GPT-OSS 120B".data(using: .utf8)!, "GPT-OSS 120B"),
-        ("Gemini 4 Argon".data(using: .utf8)!, "Gemini 4 Argon")
-    ]
     
     private func getSessionMetadata(for convId: String, dbURL: URL) -> SessionMetadata {
         return loadSessionMetadata(from: dbURL)
@@ -170,7 +166,9 @@ class TokenStatsManager {
                     if let blobPtr = sqlite3_column_blob(stmtModel, 1) {
                         let bytes = Int(sqlite3_column_bytes(stmtModel, 1))
                         let d = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: blobPtr), count: bytes, deallocator: .none)
-                        modelMap[idx] = extractModelName(from: d)
+                        if let name = TokenStatsManager.extractModelName(from: d) {
+                            modelMap[idx] = name
+                        }
                     }
                 }
                 sqlite3_finalize(stmtModel)
@@ -205,7 +203,9 @@ class TokenStatsManager {
         while index < bytes.count {
             let b = bytes[index]
             index += 1
-            val |= UInt64(b & 0x7F) << shift
+            if shift < 64 {
+                val |= UInt64(b & 0x7F) << shift
+            }
             shift += 7
             if (b & 0x80) == 0 { break }
         }
@@ -266,12 +266,142 @@ class TokenStatsManager {
         return 0.0
     }
     
-    private func extractModelName(from data: Data) -> String {
-        for (patternData, name) in TokenStatsManager.knownPatterns {
-            if data.range(of: patternData) != nil {
-                return name
+    /// Converts a raw model slug (e.g. "gemini-4-neon-high") into a human-readable display name.
+    static func formatModelSlug(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Unknown Model" }
+        if trimmed.contains(" ") { return trimmed }
+
+        var tokens = trimmed.split(separator: "-", omittingEmptySubsequences: true).map(String.init)
+        guard !tokens.isEmpty else { return trimmed }
+
+        let tierTokens: Set<String> = ["high", "medium", "low", "thinking", "minimal", "fast", "tiered", "preview"]
+        var suffix: String? = nil
+        if tokens.count > 1 {
+            let lastLower = tokens[tokens.count - 1].lowercased()
+            if tierTokens.contains(lastLower) {
+                tokens.removeLast()
+                suffix = lastLower.prefix(1).uppercased() + lastLower.dropFirst()
             }
         }
-        return "Gemini 3.8 Flash (Medium)"
+
+        // Merge adjacent pure-digit version segments (e.g. ["4", "6"] -> ["4.6"])
+        var mergedTokens: [String] = []
+        var prevWasDigits = false
+        for tok in tokens {
+            let isDigits = tok.allSatisfy { $0.isASCII && $0.isNumber }
+            if isDigits && prevWasDigits && !mergedTokens.isEmpty {
+                mergedTokens[mergedTokens.count - 1] += ".\(tok)"
+            } else {
+                mergedTokens.append(tok)
+            }
+            prevWasDigits = isDigits
+        }
+
+        var formattedTokens: [String] = []
+        let acronyms: Set<String> = ["ai", "llm", "api"]
+        for tok in mergedTokens {
+            let lower = tok.lowercased()
+            if lower == "gpt" {
+                formattedTokens.append("GPT")
+            } else if lower == "oss" {
+                if formattedTokens.last == "GPT" {
+                    formattedTokens[formattedTokens.count - 1] = "GPT-OSS"
+                } else {
+                    formattedTokens.append("OSS")
+                }
+            } else if acronyms.contains(lower) {
+                formattedTokens.append(lower.uppercased())
+            } else if tok.count >= 2,
+                      tok.dropLast().allSatisfy({ $0.isASCII && $0.isNumber }),
+                      let lastChar = lower.last,
+                      lastChar == "b" || lastChar == "m" || lastChar == "k" {
+                formattedTokens.append(String(tok.dropLast()) + String(lastChar).uppercased())
+            } else {
+                formattedTokens.append(tok.prefix(1).uppercased() + tok.dropFirst())
+            }
+        }
+
+        let baseName = formattedTokens.joined(separator: " ")
+        if let suffix = suffix {
+            return "\(baseName) (\(suffix))"
+        }
+        return baseName
+    }
+
+    /// Extracts the display model name from a `gen_metadata` protobuf blob (field 1.21, falling back to formatted 1.19).
+    static func extractModelName(from data: Data) -> String? {
+        let bytes = [UInt8](data)
+        var idx = 0
+        var fallbackSlug: String? = nil
+
+        while idx < bytes.count {
+            let key = decodeVarint(bytes, from: &idx)
+            let fieldNum = key >> 3
+            let wireType = key & 7
+            guard fieldNum > 0 else { break }
+
+            switch wireType {
+            case 0:
+                _ = decodeVarint(bytes, from: &idx)
+            case 1:
+                guard idx + 8 <= bytes.count else { return fallbackSlug.map(formatModelSlug) }
+                idx += 8
+            case 2:
+                let length64 = decodeVarint(bytes, from: &idx)
+                guard length64 <= UInt64(bytes.count - idx) else { return fallbackSlug.map(formatModelSlug) }
+                let length = Int(length64)
+                let end = idx + length
+                if fieldNum == 1 {
+                    let inner = Array(bytes[idx..<end])
+                    var innerIdx = 0
+                    while innerIdx < inner.count {
+                        let innerKey = decodeVarint(inner, from: &innerIdx)
+                        let innerFieldNum = innerKey >> 3
+                        let innerWireType = innerKey & 7
+                        guard innerFieldNum > 0 else { break }
+
+                        switch innerWireType {
+                        case 0:
+                            _ = decodeVarint(inner, from: &innerIdx)
+                        case 1:
+                            guard innerIdx + 8 <= inner.count else { innerIdx = inner.count; break }
+                            innerIdx += 8
+                        case 2:
+                            let innerLen64 = decodeVarint(inner, from: &innerIdx)
+                            guard innerLen64 <= UInt64(inner.count - innerIdx) else { innerIdx = inner.count; break }
+                            let innerLen = Int(innerLen64)
+                            let innerEnd = innerIdx + innerLen
+                            if innerFieldNum == 21,
+                               let str = String(bytes: inner[innerIdx..<innerEnd], encoding: .utf8)?
+                                   .trimmingCharacters(in: .whitespacesAndNewlines),
+                               !str.isEmpty {
+                                return str
+                            } else if innerFieldNum == 19,
+                                      fallbackSlug == nil,
+                                      let slug = String(bytes: inner[innerIdx..<innerEnd], encoding: .utf8)?
+                                          .trimmingCharacters(in: .whitespacesAndNewlines),
+                                      !slug.isEmpty {
+                                fallbackSlug = slug
+                            }
+                            innerIdx = innerEnd
+                        case 5:
+                            guard innerIdx + 4 <= inner.count else { innerIdx = inner.count; break }
+                            innerIdx += 4
+                        default:
+                            innerIdx = inner.count
+                        }
+                    }
+                }
+                idx = end
+            case 5:
+                guard idx + 4 <= bytes.count else { return fallbackSlug.map(formatModelSlug) }
+                idx += 4
+            default:
+                return fallbackSlug.map(formatModelSlug)
+            }
+        }
+
+        return fallbackSlug.map(formatModelSlug)
     }
 }

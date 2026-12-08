@@ -390,6 +390,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let flash = configs.first(where: { $0.label.localizedCaseInsensitiveContains("Flash") }) {
             return flash
         }
+        if let gemini = configs.first(where: { $0.label.localizedCaseInsensitiveContains("Gemini") }) {
+            return gemini
+        }
         return configs.first
     }
     
